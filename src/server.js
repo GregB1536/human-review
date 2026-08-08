@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { atomicWrite, Store, resolveAsset } from "./state.js";
 import { injectSdk, stripSdk } from "./html-transform.js";
+import { startProxy } from "./local-proxy.js";
 import { isMarkdown, renderMarkdownPage } from "./markdown.js";
 import { canonicalTarget, ensureStateDir, localUrl, SERVER_PROTOCOL, serverPath, targetKey } from "./paths.js";
 import { invocation, shellQuote } from "./setup.js";
@@ -114,6 +115,9 @@ export function createServer() {
   );
   const watched = new Map(); // key -> { file }
   const lastWritten = new Map(); // key -> content hash human-review itself wrote
+  /** One private origin per reviewed app, shared by every route of that app. */
+  const proxies = new Map(); // target origin -> { origin, port, close }
+  const starting = new Map(); // target origin -> in-flight startProxy promise
 
   let lastActivity = Date.now();
   const touch = () => {
@@ -154,6 +158,72 @@ export function createServer() {
   function broadcastAgent(entryKey) {
     const state = agentState(entryKey);
     for (const session of sessionsForEntry(entryKey)) emit(session, "agent", { state });
+  }
+
+  // ------------------------------------------------------------- app proxies
+
+  /** Where the chrome page and the SDK module are served from. */
+  const reviewOrigin = () => `http://127.0.0.1:${server.address()?.port}`;
+
+  const appOrigin = (page) => (page && page.kind === "url" ? new URL(page.url).origin : null);
+
+  /** The reviewed route as the browser must ask for it: same path, our port. */
+  function proxyUrl(proxy, url) {
+    const parsed = new URL(url);
+    return `${proxy.origin}${parsed.pathname}${parsed.search}`;
+  }
+
+  /**
+   * A localhost review is served through a proxy on its own port, so the app's
+   * relative URLs — API calls, fonts, its own routes — all resolve to the app.
+   * One proxy per app origin; every route of that app shares it.
+   */
+  function ensureProxy(page) {
+    const origin = appOrigin(page);
+    if (!origin) return Promise.resolve(null);
+    const live = proxies.get(origin);
+    if (live) return Promise.resolve(live);
+    let job = starting.get(origin);
+    if (!job) {
+      job = startProxy(origin, {
+        injectHtml: (html, { url }) => {
+          // The key names the reviewed page when we know it; an in-app
+          // navigation we never registered still gets a working SDK.
+          const key = store.pageForTarget(url)?.key || targetKey(url);
+          const chrome = reviewOrigin();
+          const src = `${chrome}/sdk.js?key=${encodeURIComponent(key)}&chrome=${encodeURIComponent(chrome)}`;
+          return injectSdk(html, key, { src });
+        },
+      }).then(
+        (proxy) => {
+          starting.delete(origin);
+          proxies.set(origin, proxy);
+          return proxy;
+        },
+        (err) => {
+          starting.delete(origin);
+          throw err;
+        }
+      );
+      starting.set(origin, job);
+    }
+    return job;
+  }
+
+  /** Close proxies for apps no live session can still reach. */
+  function reapProxies() {
+    const reachable = new Set();
+    for (const session of sessions.values()) {
+      for (const key of session.visited) {
+        const origin = appOrigin(store.page(key));
+        if (origin) reachable.add(origin);
+      }
+    }
+    for (const [origin, proxy] of proxies) {
+      if (reachable.has(origin)) continue;
+      proxy.close();
+      proxies.delete(origin);
+    }
   }
 
   // ------------------------------------------------------------- file watch
@@ -322,6 +392,7 @@ export function createServer() {
       res.end();
     }
     session.clients.clear();
+    reapProxies();
     // Another window on the same target keeps its agent connection alive.
     if (sessionsForEntry(session.entryKey).length > 0) return;
     const set = pollers.get(session.entryKey);
@@ -401,11 +472,15 @@ export function createServer() {
     const entry = session ? store.page(session.entryKey) : null;
     const currentTarget = page.kind === "url" ? page.url : page.file;
     const pollTarget = entry ? (entry.kind === "url" ? entry.url : entry.file) : currentTarget;
+    // Localhost pages render from their own proxy origin; file and Markdown
+    // pages keep loading from the review server's alternate loopback hostname.
+    const proxy = proxies.get(appOrigin(page));
     return {
       key: page.key,
       kind: page.kind === "url" ? "url" : "file",
       file: currentTarget,
       ...(page.kind === "url" ? { url: page.url } : {}),
+      ...(proxy ? { artifactOrigin: proxy.origin, artifactUrl: proxyUrl(proxy, page.url) } : {}),
       filename: page.kind === "url" ? new URL(page.url).pathname || page.url : path.basename(page.file),
       markdown: page.kind !== "url" && isMarkdown(page.file),
       feedbackOnly: page.kind === "url",
@@ -463,6 +538,7 @@ export function createServer() {
           // Fail during open with a useful message rather than opening a blank review.
           await fetchLocalPage(target.value);
           page = store.openUrl(target.value);
+          await ensureProxy(page);
         } else {
           if (!fs.existsSync(target.value)) return json(res, 404, { error: `File not found: ${target.value}` });
           const html = fs.readFileSync(target.value, "utf8");
@@ -477,6 +553,14 @@ export function createServer() {
 
       // --- the chrome page
       if (route.startsWith("/s/")) {
+        // The SDK inside a proxied app addresses this window as
+        // http://127.0.0.1:<port> (reviewOrigin). Opened under the localhost
+        // spelling, every one of those postMessages would fail the browser's
+        // targetOrigin check silently — so pin the shell to one spelling.
+        if (host.startsWith("localhost:")) {
+          res.writeHead(302, { location: `http://127.0.0.1:${port}${req.url}`, "cache-control": "no-store" });
+          return res.end();
+        }
         const id = route.slice(3);
         if (!sessions.has(id)) {
           res.writeHead(404, { "content-type": "text/plain" });
@@ -499,37 +583,31 @@ export function createServer() {
           res.writeHead(404, { "content-type": "text/plain" });
           return res.end("Unknown page");
         }
+        // A localhost app is never copied onto this origin — it is served whole
+        // from its own proxy port, where its relative URLs still work.
+        if (page.kind === "url") {
+          let proxy;
+          try {
+            proxy = await ensureProxy(page);
+          } catch (err) {
+            res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+            return res.end(`Could not open a review proxy for ${page.url}: ${err.message}`);
+          }
+          res.writeHead(302, { location: proxyUrl(proxy, page.url), "cache-control": "no-store" });
+          return res.end();
+        }
         if (!asset || asset === "index.html") {
           let html = "";
-          let sdkOptions = {};
-          if (page.kind === "url") {
-            try {
-              const fetched = await fetchLocalPage(page.url);
-              html = fetched.html;
-              sdkOptions = {
-                baseHref: fetched.resolvedUrl,
-                src: `http://${host}/sdk.js?key=${encodeURIComponent(key)}`,
-              };
-            } catch (err) {
-              res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
-              return res.end(`Could not load ${page.url}: ${err.message}`);
-            }
-          } else {
-            try {
-              html = fs.readFileSync(page.file, "utf8");
-            } catch {
-              res.writeHead(404, { "content-type": "text/plain" });
-              return res.end("File is gone");
-            }
-            // Markdown reviews render on the fly; the source file stays untouched.
-            if (isMarkdown(page.file)) html = renderMarkdownPage(html, page.file);
+          try {
+            html = fs.readFileSync(page.file, "utf8");
+          } catch {
+            res.writeHead(404, { "content-type": "text/plain" });
+            return res.end("File is gone");
           }
+          // Markdown reviews render on the fly; the source file stays untouched.
+          if (isMarkdown(page.file)) html = renderMarkdownPage(html, page.file);
           res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
-          return res.end(injectSdk(html, key, sdkOptions));
-        }
-        if (page.kind === "url") {
-          res.writeHead(404, { "content-type": "text/plain" });
-          return res.end("Localhost assets load from the reviewed development server.");
+          return res.end(injectSdk(html, key));
         }
         const target = resolveAsset(page.file, asset.split("?")[0]);
         if (!target) {
@@ -577,6 +655,8 @@ export function createServer() {
           const sid = url.searchParams.get("session");
           const session = sid ? sessions.get(sid) : null;
           seen(session);
+          // The chrome needs the app's proxy origin to point the frame at it.
+          await ensureProxy(store.page(key)).catch(() => null);
           const body = pageState(key, session);
           if (session) body.others = otherPages(session);
           return json(res, 200, body);
@@ -702,6 +782,7 @@ export function createServer() {
         const session = sessions.get(bootMatch[1]);
         if (!session) return json(res, 404, { error: "unknown session" });
         seen(session);
+        await ensureProxy(store.page(session.activeKey)).catch(() => null);
         return json(res, 200, {
           key: session.activeKey,
           page: pageState(session.activeKey, session),
@@ -737,6 +818,7 @@ export function createServer() {
           if (target.kind !== "url") return json(res, 400, { error: "not a localhost route" });
           await fetchLocalPage(target.value);
           const page = store.openUrl(target.value);
+          await ensureProxy(page);
           session.activeKey = page.key;
           session.visited.add(page.key);
           return json(res, 200, { key: page.key, page: pageState(page.key) });
@@ -835,6 +917,8 @@ export function createServer() {
       }
     }
 
+    reapProxies();
+
     // Busy means a connected browser or a listening agent — a session record
     // alone must not keep the process alive forever.
     const busy = [...sessions.values()].some((s) => s.clients.size > 0) || [...pollers.values()].some((s) => s.size > 0);
@@ -846,6 +930,8 @@ export function createServer() {
     clearInterval(sweep);
     for (const entry of watched.values()) fs.unwatchFile(entry.file);
     watched.clear();
+    for (const proxy of proxies.values()) proxy.close();
+    proxies.clear();
     server.close();
   };
 
