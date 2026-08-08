@@ -22,10 +22,16 @@ const SAVE_DEBOUNCE_MS = 700;
 const EDIT_FLUSH_MS = 500;
 const MEDIA = /^(img|svg|canvas|video|picture|iframe|hr|figure)$/i;
 
-// The chrome page lives on the other loopback hostname (a separate origin, so
-// the reviewed document can never touch it directly). Address it explicitly so
-// nothing we post can be read by any other embedder.
-const CHROME_ORIGIN = `${location.protocol}//${location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1"}:${location.port}`;
+// The chrome page is a separate origin the reviewed document can never touch
+// directly. Address it explicitly so nothing we post can be read by any other
+// embedder. A proxied localhost app loads this module cross-origin, so its
+// script URL names the chrome origin; file and Markdown artifacts load it from
+// the review server itself, where chrome is the other loopback hostname on the
+// same port.
+const declaredChrome = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.exec(new URL(import.meta.url).searchParams.get("chrome") || "");
+const CHROME_ORIGIN =
+  (declaredChrome && declaredChrome[0]) ||
+  `${location.protocol}//${location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1"}:${location.port}`;
 
 const post = (type, payload) => parent.postMessage({ ...payload, type }, CHROME_ORIGIN);
 

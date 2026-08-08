@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { atomicWrite, Store, resolveAsset } from "./state.js";
 import { injectSdk, stripSdk } from "./html-transform.js";
+import { startProxy } from "./local-proxy.js";
 import { isMarkdown, renderMarkdownPage } from "./markdown.js";
 import { canonicalTarget, ensureStateDir, localUrl, SERVER_PROTOCOL, serverPath, stateDir, targetKey } from "./paths.js";
 import { invocation, shellQuote } from "./setup.js";
@@ -179,10 +180,11 @@ export function createServer() {
   );
   /** Unguessable path segment for the artifact route, which the iframe cannot send a header to. */
   const viewToken = crypto.randomBytes(8).toString("hex");
-  /** The localhost page most recently served, for proxying its app's own requests. */
-  let lastUrlPageKey = null;
   const watched = new Map(); // key -> { file }
   const lastWritten = new Map(); // key -> content hash human-review itself wrote
+  /** One private origin per reviewed app, shared by every route of that app. */
+  const proxies = new Map(); // target origin -> { origin, port, close }
+  const starting = new Map(); // target origin -> in-flight startProxy promise
 
   let lastActivity = Date.now();
   const touch = () => {
@@ -298,6 +300,72 @@ export function createServer() {
       clearTimeout(poller.graceTimer);
       set.delete(poller);
       poller.res.end(JSON.stringify(payload));
+    }
+  }
+
+  // ------------------------------------------------------------- app proxies
+
+  /** Where the chrome page and the SDK module are served from. */
+  const reviewOrigin = () => `http://127.0.0.1:${server.address()?.port}`;
+
+  const appOrigin = (page) => (page && page.kind === "url" ? new URL(page.url).origin : null);
+
+  /** The reviewed route as the browser must ask for it: same path, our port. */
+  function proxyUrl(proxy, url) {
+    const parsed = new URL(url);
+    return `${proxy.origin}${parsed.pathname}${parsed.search}`;
+  }
+
+  /**
+   * A localhost review is served through a proxy on its own port, so the app's
+   * relative URLs — API calls, fonts, its own routes — all resolve to the app.
+   * One proxy per app origin; every route of that app shares it.
+   */
+  function ensureProxy(page) {
+    const origin = appOrigin(page);
+    if (!origin) return Promise.resolve(null);
+    const live = proxies.get(origin);
+    if (live) return Promise.resolve(live);
+    let job = starting.get(origin);
+    if (!job) {
+      job = startProxy(origin, {
+        injectHtml: (html, { url }) => {
+          // The key names the reviewed page when we know it; an in-app
+          // navigation we never registered still gets a working SDK.
+          const key = store.pageForTarget(url)?.key || targetKey(url);
+          const chrome = reviewOrigin();
+          const src = `${chrome}/sdk.js?key=${encodeURIComponent(key)}&chrome=${encodeURIComponent(chrome)}`;
+          return injectSdk(html, key, { src });
+        },
+      }).then(
+        (proxy) => {
+          starting.delete(origin);
+          proxies.set(origin, proxy);
+          return proxy;
+        },
+        (err) => {
+          starting.delete(origin);
+          throw err;
+        }
+      );
+      starting.set(origin, job);
+    }
+    return job;
+  }
+
+  /** Close proxies for apps no live session can still reach. */
+  function reapProxies() {
+    const reachable = new Set();
+    for (const session of sessions.values()) {
+      for (const key of session.visited) {
+        const origin = appOrigin(store.page(key));
+        if (origin) reachable.add(origin);
+      }
+    }
+    for (const [origin, proxy] of proxies) {
+      if (reachable.has(origin)) continue;
+      proxy.close();
+      proxies.delete(origin);
     }
   }
 
@@ -567,6 +635,7 @@ export function createServer() {
       res.end();
     }
     session.clients.clear();
+    reapProxies();
     // Another window on the same target keeps its agent connection alive.
     if (sessionsForEntry(session.entryKey).length > 0) return;
     // A batch the user sent must reach the agent before the close does; the
@@ -668,11 +737,15 @@ export function createServer() {
     const currentTarget = page.kind === "url" ? page.url : page.file;
     const pollTarget = entry ? (entry.kind === "url" ? entry.url : entry.file) : currentTarget;
     const coverage = coverageFor(key);
+    // Localhost pages render from their own proxy origin; file and Markdown
+    // pages keep loading from the review server's alternate loopback hostname.
+    const proxy = proxies.get(appOrigin(page));
     return {
       key: page.key,
       kind: page.kind === "url" ? "url" : "file",
       file: currentTarget,
       ...(page.kind === "url" ? { url: page.url } : {}),
+      ...(proxy ? { artifactOrigin: proxy.origin, artifactUrl: proxyUrl(proxy, page.url) } : {}),
       filename: page.kind === "url" ? new URL(page.url).pathname || page.url : path.basename(page.file),
       markdown: page.kind !== "url" && isMarkdown(page.file),
       feedbackOnly: page.kind === "url",
@@ -699,42 +772,6 @@ export function createServer() {
     "/serialize.js": ["serialize.js", CORS],
   };
 
-  /**
-   * A localhost app under review keeps fetching from its own origin: API
-   * calls, route prefetches, chunk loads, images from `srcset`. Inside the
-   * review those land here instead, so anything that is not ours is passed
-   * through to the app, unchanged in both directions.
-   */
-  function proxyToApp(req, res, target) {
-    const headers = { ...req.headers, host: target.host };
-    delete headers.cookie;
-    const upstream = http.request(target, { method: req.method, headers }, (up) => {
-      const out = { ...up.headers };
-      // The response now lives on the review origin; app cookies must not
-      // land here, and frame-blocking headers would blank the iframe.
-      delete out["set-cookie"];
-      delete out["x-frame-options"];
-      delete out["content-security-policy"];
-      res.writeHead(up.statusCode || 502, out);
-      up.pipe(res);
-    });
-    upstream.on("error", (err) => {
-      if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
-      res.end(`Could not reach ${target.href}: ${err.message}`);
-    });
-    req.pipe(upstream);
-  }
-
-  /** The localhost page whose app a stray request belongs to, if any. */
-  function appPageFor(req) {
-    const cookie = String(req.headers.cookie || "");
-    const match = cookie.match(/(?:^|;\s*)__hr_page=([a-f0-9]+)/);
-    const fromCookie = match ? store.page(match[1]) : null;
-    if (fromCookie && fromCookie.kind === "url") return fromCookie;
-    const last = lastUrlPageKey ? store.page(lastUrlPageKey) : null;
-    return last && last.kind === "url" ? last : null;
-  }
-
   const server = http.createServer(async (req, res) => {
     touch();
     const url = new URL(req.url, "http://127.0.0.1");
@@ -752,14 +789,6 @@ export function createServer() {
       }
 
       if (route === "/health") return json(res, 200, { ok: true, pid: process.pid, protocol: SERVER_PROTOCOL });
-
-      // Our own callers always send the token; an app under review never
-      // does. Anything else it asks for is its own, and goes to the app.
-      const ours = STATIC[route] || route.startsWith("/artifact/") || route.startsWith("/s/") || route.startsWith("/events/");
-      if (!ours && !req.headers["x-human-review-token"]) {
-        const appPage = appPageFor(req);
-        if (appPage) return proxyToApp(req, res, new URL(`${route}${url.search}`, appPage.url));
-      }
 
       // Every API route needs the per-run token; static assets and the
       // unguessable /s/<id> chrome page do not.
@@ -784,6 +813,7 @@ export function createServer() {
           // Fail during open with a useful message rather than opening a blank review.
           await fetchLocalPage(target.value);
           page = store.openUrl(target.value);
+          await ensureProxy(page);
         } else {
           if (!fs.existsSync(target.value)) return json(res, 404, { error: `File not found: ${target.value}` });
           page = openFile(target.value);
@@ -813,6 +843,14 @@ export function createServer() {
 
       // --- the chrome page
       if (route.startsWith("/s/")) {
+        // The SDK inside a proxied app addresses this window as
+        // http://127.0.0.1:<port> (reviewOrigin). Opened under the localhost
+        // spelling, every one of those postMessages would fail the browser's
+        // targetOrigin check silently — so pin the shell to one spelling.
+        if (host.startsWith("localhost:")) {
+          res.writeHead(302, { location: `http://127.0.0.1:${port}${req.url}`, "cache-control": "no-store" });
+          return res.end();
+        }
         const id = route.slice(3);
         if (!sessions.has(id)) {
           res.writeHead(404, { "content-type": "text/plain" });
@@ -837,40 +875,9 @@ export function createServer() {
           res.writeHead(404, { "content-type": "text/plain" });
           return res.end("Unknown page");
         }
-        if (!asset || asset === "index.html") {
-          let html = "";
-          let sdkOptions = {};
-          if (page.kind === "url") {
-            try {
-              const fetched = await fetchLocalPage(page.url);
-              html = fetched.html;
-              sdkOptions = {
-                baseHref: fetched.resolvedUrl,
-                src: `http://${host}/sdk.js?key=${encodeURIComponent(key)}`,
-              };
-            } catch (err) {
-              res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
-              return res.end(`Could not load ${page.url}: ${err.message}`);
-            }
-          } else {
-            try {
-              html = fs.readFileSync(page.file, "utf8");
-            } catch {
-              res.writeHead(404, { "content-type": "text/plain" });
-              return res.end("File is gone");
-            }
-            // Markdown reviews render on the fly; the source file stays untouched.
-            if (isMarkdown(page.file)) html = renderMarkdownPage(html, page.file);
-          }
-          const headers = { "content-type": MIME[".html"], "cache-control": "no-store" };
-          if (page.kind === "url") {
-            // Names the app that later same-origin requests belong to.
-            lastUrlPageKey = key;
-            headers["set-cookie"] = `__hr_page=${key}; Path=/; SameSite=Lax`;
-          }
-          res.writeHead(200, headers);
-          return res.end(injectSdk(html, key, sdkOptions));
-        }
+        // A localhost app is never copied onto this origin — it is served whole
+        // from its own proxy port, where its relative URLs still work. Only the
+        // images pasted into its review are ours, staged outside the app.
         if (page.kind === "url") {
           const stagedPrefix = "__human_review_paste__/";
           if (asset.startsWith(stagedPrefix)) {
@@ -881,7 +888,28 @@ export function createServer() {
             }
             return serveFile(res, path.join(stateDir(), "pasted", key, name));
           }
-          return proxyToApp(req, res, new URL(`${asset}${url.search}`, page.url));
+          let proxy;
+          try {
+            proxy = await ensureProxy(page);
+          } catch (err) {
+            res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+            return res.end(`Could not open a review proxy for ${page.url}: ${err.message}`);
+          }
+          res.writeHead(302, { location: proxyUrl(proxy, page.url), "cache-control": "no-store" });
+          return res.end();
+        }
+        if (!asset || asset === "index.html") {
+          let html = "";
+          try {
+            html = fs.readFileSync(page.file, "utf8");
+          } catch {
+            res.writeHead(404, { "content-type": "text/plain" });
+            return res.end("File is gone");
+          }
+          // Markdown reviews render on the fly; the source file stays untouched.
+          if (isMarkdown(page.file)) html = renderMarkdownPage(html, page.file);
+          res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
+          return res.end(injectSdk(html, key));
         }
         const target = resolveAsset(page.file, asset.split("?")[0]);
         if (!target) {
@@ -917,6 +945,8 @@ export function createServer() {
           const sid = url.searchParams.get("session");
           const session = sid ? sessions.get(sid) : null;
           seen(session);
+          // The chrome needs the app's proxy origin to point the frame at it.
+          await ensureProxy(store.page(key)).catch(() => null);
           const body = pageState(key, session);
           if (session) body.others = otherPages(session);
           return json(res, 200, body);
@@ -1079,7 +1109,7 @@ export function createServer() {
           const saved = path.join(dir, name);
           fs.writeFileSync(saved, bytes);
           return json(res, 200, {
-            src: staged ? `/artifact/${viewToken}/${key}/__human_review_paste__/${name}` : `assets/${name}`,
+            src: staged ? `${reviewOrigin()}/artifact/${viewToken}/${key}/__human_review_paste__/${name}` : `assets/${name}`,
             ...(staged ? { stagedId: name } : {}),
           });
         }
@@ -1158,6 +1188,7 @@ export function createServer() {
         const session = sessions.get(bootMatch[1]);
         if (!session) return json(res, 404, { error: "unknown session" });
         seen(session);
+        await ensureProxy(store.page(session.activeKey)).catch(() => null);
         return json(res, 200, {
           key: session.activeKey,
           page: pageState(session.activeKey, session),
@@ -1195,6 +1226,7 @@ export function createServer() {
           if (target.kind !== "url") return json(res, 400, { error: "not a localhost route" });
           await fetchLocalPage(target.value);
           const page = store.openUrl(target.value);
+          await ensureProxy(page);
           session.activeKey = page.key;
           session.visited.add(page.key);
           return json(res, 200, { key: page.key, page: pageState(page.key) });
@@ -1318,6 +1350,8 @@ export function createServer() {
       }
     }
 
+    reapProxies();
+
     // Busy means a connected browser or a listening agent — a session record
     // alone must not keep the process alive forever.
     const busy = [...sessions.values()].some((s) => s.clients.size > 0) || [...pollers.values()].some((s) => s.size > 0);
@@ -1329,6 +1363,8 @@ export function createServer() {
     clearInterval(sweep);
     for (const entry of watched.values()) fs.unwatchFile(entry.file);
     watched.clear();
+    for (const proxy of proxies.values()) proxy.close();
+    proxies.clear();
     server.close();
   };
 

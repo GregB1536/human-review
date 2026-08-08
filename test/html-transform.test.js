@@ -12,6 +12,13 @@ const LOCALHOST_PAGE = `<!DOCTYPE html>
 <html><head><title>Spec</title><link rel="stylesheet" href="/_next/app.css"></head>
 <body><a href="/wiki/lesson">Lesson</a><img src="./hero.png"><script src="/_next/app.js"></script></body></html>`;
 
+// What an older version injected into a fetched localhost copy. Files saved
+// back then must still strip clean today.
+const LEGACY_URL_PAGE =
+  '<!DOCTYPE html><html><head><script data-eh-route>history.replaceState(null,"","/wiki")</script>' +
+  '<base data-eh-sdk href="http://localhost:3000/"><title>Spec</title></head>' +
+  '<body><h1>Hello</h1><script data-eh-sdk type="module" src="/sdk.js?key=k"></script></body></html>';
+
 test("injectSdk adds exactly one script before </body>", () => {
   const out = injectSdk(PAGE, "abc123");
   const tags = out.match(/<script[^>]*data-eh-sdk/g) || [];
@@ -47,24 +54,27 @@ test("a page with only </html> gets the script before it", () => {
   assert.ok(out.indexOf("data-eh-sdk") < out.indexOf("</html>"));
 });
 
-test("localhost pages get absolute assets, their real route, and one sdk", () => {
-  const options = {
-    src: "http://127.0.0.1:4444/sdk.js?key=k",
-    baseHref: "http://localhost:3000/wiki?view=course#lesson",
-  };
+test("localhost pages keep their own URLs untouched and get one cross-origin sdk", () => {
+  const options = { src: "http://127.0.0.1:4444/sdk.js?key=k&chrome=http%3A%2F%2F127.0.0.1%3A4444" };
   const once = injectSdk(LOCALHOST_PAGE, "k", options);
   const twice = injectSdk(once, "k", options);
-  assert.equal((twice.match(/<base[^>]*data-eh-sdk/g) || []).length, 0);
   assert.equal((twice.match(/<script[^>]*data-eh-sdk/g) || []).length, 1);
-  assert.equal((twice.match(/<script[^>]*data-eh-route/g) || []).length, 1);
-  assert.ok(twice.includes('history.replaceState(null,"",location.origin+"/wiki?view=course#lesson")'));
-  assert.ok(twice.indexOf("data-eh-route") < twice.indexOf("<title>"));
-  assert.ok(twice.includes('href="http://localhost:3000/_next/app.css"'));
-  assert.ok(twice.includes('src="http://localhost:3000/_next/app.js"'));
-  assert.ok(twice.includes('src="http://localhost:3000/hero.png"'));
+  // The app renders from its own proxy origin now, so its relative URLs are
+  // correct as written — rewriting them is the old, broken behaviour.
+  assert.ok(twice.includes('href="/_next/app.css"'));
+  assert.ok(twice.includes('src="/_next/app.js"'));
+  assert.ok(twice.includes('src="./hero.png"'));
   assert.ok(twice.includes('<a href="/wiki/lesson">'));
-  assert.ok(twice.includes('src="http://127.0.0.1:4444/sdk.js?key=k"'));
-  assert.ok(!stripSdk(twice).includes("data-eh-route"));
+  assert.ok(twice.includes('src="http://127.0.0.1:4444/sdk.js?key=k&amp;chrome=http%3A%2F%2F127.0.0.1%3A4444"'));
+  assert.equal(stripSdk(twice), LOCALHOST_PAGE);
+});
+
+test("pages saved by the base-tag era still strip clean", () => {
+  const clean = stripSdk(LEGACY_URL_PAGE);
+  assert.ok(!clean.includes("data-eh-sdk"));
+  assert.ok(!clean.includes("data-eh-route"));
+  assert.ok(!clean.includes("<base"));
+  assert.ok(clean.includes("<h1>Hello</h1>"));
 });
 
 test("a script containing the literal '</body>' does not fool injection", () => {

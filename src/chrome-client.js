@@ -70,8 +70,9 @@ async function api(path, options) {
   return res.json();
 }
 
-// Keep the reviewed app on a different loopback origin from the review shell.
-// This gives route-aware frameworks a real origin without exposing the parent UI.
+// File and Markdown artifacts load from the other loopback hostname — a
+// separate origin from the review shell. Localhost apps go further: each one
+// renders from its own proxy port, published on the page as artifactUrl.
 const ARTIFACT_HOST = location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
 const ARTIFACT_ORIGIN = `${location.protocol}//${ARTIFACT_HOST}:${location.port}`;
 
@@ -96,6 +97,11 @@ function showInFrame(url) {
 }
 
 function artifactUrl(key, bust = false) {
+  if (state.page && state.page.key === key && state.page.artifactUrl) {
+    // The proxy strips this marker before the app sees the request.
+    const bustQuery = bust ? `${state.page.artifactUrl.includes("?") ? "&" : "?"}__hr=${Date.now()}` : "";
+    return `${state.page.artifactUrl}${bustQuery}`;
+  }
   const query = bust ? `?t=${Date.now()}` : "";
   return `${ARTIFACT_ORIGIN}/artifact/${state.artifactToken}/${key}/index.html${query}`;
 }

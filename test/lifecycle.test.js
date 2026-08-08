@@ -354,7 +354,7 @@ test("a self-rendering page reports edits_saved: false", async (t) => {
   assert.doesNotMatch(batch.next_step, /edits_saved: true/);
 });
 
-test("the artifact route needs the per-run secret, and a localhost app's own requests are proxied", async (t) => {
+test("the artifact route needs the per-run secret, and a localhost app is handed to its own proxy origin", async (t) => {
   const app = http.createServer((req, res) => {
     if (req.url === "/wiki") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -364,7 +364,7 @@ test("the artifact route needs the per-run secret, and a localhost app's own req
       let body = "";
       req.on("data", (c) => (body += c));
       req.on("end", () => {
-        res.writeHead(200, { "content-type": "application/json", "set-cookie": "app=1", "x-frame-options": "DENY" });
+        res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ hello: "from the app", got: body, host: req.headers.host }));
       });
       return undefined;
@@ -383,31 +383,28 @@ test("the artifact route needs the per-run secret, and a localhost app's own req
   const noSecret = await request(port, "", { route: `/artifact/${opened.key}/index.html` });
   assert.equal(noSecret.status, 404);
   const page = await request(port, "", { route: `/artifact/${opened.artifactToken}/${opened.key}/index.html` });
-  assert.equal(page.status, 200);
-  assert.match(page.raw, new RegExp(`srcset="http://localhost:${app.address().port}/a.png 1x, http://localhost:${app.address().port}/b.png 2x"`));
-  assert.match(String(page.headers["set-cookie"]), /__hr_page=/);
+  assert.equal(page.status, 302);
+  const proxied = new URL(page.headers.location);
+  assert.notEqual(proxied.port, String(port), "the app renders from its own origin, not the review server's");
+  assert.equal(proxied.pathname, "/wiki");
 
-  const css = await request(port, "", { route: `/artifact/${opened.artifactToken}/${opened.key}/_next/wiki.css` });
+  // The app's relative URLs resolve against its proxy origin, untouched.
+  const css = await request(Number(proxied.port), "", { route: "/_next/wiki.css" });
   assert.equal(css.status, 200);
   assert.equal(css.raw, "/* /_next/wiki.css */");
-
-  const proxied = await request(port, "", {
+  const api = await request(Number(proxied.port), "", {
     method: "POST",
     route: "/api/hello?x=1",
-    headers: { cookie: `__hr_page=${opened.key}`, "content-type": "text/plain" },
+    headers: { "content-type": "text/plain" },
     body: { ping: true },
   });
-  assert.equal(proxied.status, 200, proxied.raw);
-  const answer = j(proxied);
-  assert.equal(answer.hello, "from the app");
-  assert.equal(answer.got, JSON.stringify({ ping: true }));
-  assert.equal(answer.host, `localhost:${app.address().port}`);
-  assert.equal(proxied.headers["set-cookie"], undefined, "app cookies do not land on the review origin");
-  assert.equal(proxied.headers["x-frame-options"], undefined);
+  assert.equal(api.status, 200, api.raw);
+  assert.equal(j(api).hello, "from the app");
+  assert.equal(j(api).got, JSON.stringify({ ping: true }));
 
-  // With the token it is our API, not the app's.
-  const ours = await request(port, token, { route: "/api/hello?x=1", headers: { cookie: `__hr_page=${opened.key}` } });
-  assert.equal(ours.status, 404);
+  // The review server itself no longer forwards tokenless requests to an app.
+  const stray = await request(port, "", { method: "POST", route: "/api/hello?x=1", body: { ping: true } });
+  assert.equal(stray.status, 401);
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

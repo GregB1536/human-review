@@ -11,6 +11,13 @@ test("localhost URL reviews retain the app origin", () => {
   assert.equal(policy.targetOrigin, artifactOrigin);
 });
 
+test("a localhost page with its own proxy origin uses it", () => {
+  const policy = framePolicy({ kind: "url", artifactOrigin: "http://127.0.0.1:9999" }, artifactOrigin);
+  assert.equal(policy.incomingOrigin, "http://127.0.0.1:9999");
+  assert.equal(policy.targetOrigin, "http://127.0.0.1:9999");
+  assert.match(policy.sandbox, /\ballow-same-origin\b/);
+});
+
 test("file and Markdown reviews use an opaque origin", () => {
   for (const page of [{ kind: "file", markdown: false }, { kind: "file", markdown: true }]) {
     const policy = framePolicy(page, artifactOrigin);
