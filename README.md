@@ -52,6 +52,63 @@ In Claude Code, the agent waits in the background and picks up your feedback the
 
 Note: For HTML files, direct edits and resizes save automatically, so closing the tab doesn't undo them — Discard on your next open, or Revert all during the review, puts the file back. For Markdown and localhost pages, click Send so your agent can apply them to the source.
 
+## Local run and health check
+
+Run from a checkout of this repo. Every command below was run from a clean shell on Node 22; the state directory is a throwaway one so your real `~/.human-review` is untouched.
+
+**Prerequisites:** Node.js 20 or newer (`engines` in `package.json`), and `npm ci` once to install the two dependencies (`marked`, plus `jsdom` for tests). There is no build step and no Makefile.
+
+```sh
+npm ci
+node src/cli.js --version        # prints 0.8.2 (the package.json version)
+```
+
+**Start.** `human-review <file>` starts the local server in the background if it is not running, then opens the review page in your browser. The port is chosen by the OS on each start unless you set `HUMAN_REVIEW_PORT`; it is recorded in `server.json` inside the state directory (`~/.human-review` by default, override with `HUMAN_REVIEW_STATE_DIR`).
+
+```sh
+export HUMAN_REVIEW_STATE_DIR="$(mktemp -d)"          # optional: keeps this run out of ~/.human-review
+printf '# Demo\n\nhello\n' > "$HUMAN_REVIEW_STATE_DIR/demo.md"
+node src/cli.js "$HUMAN_REVIEW_STATE_DIR/demo.md"
+```
+
+Expected output (the port differs per run; the browser tab opens on the URL):
+
+```text
+Reviewing demo.md
+http://127.0.0.1:64255/s/s_e1a592ad3c24
+
+Waiting for feedback? Run this in the background; it exits when the user hits Send:
+  human-review poll /private/.../demo.md
+```
+
+To start only the server, without opening a browser: `node src/server-entry.js &` (add `HUMAN_REVIEW_PORT=47821` for a fixed port). It binds to `127.0.0.1` only and exits by itself after 45 idle minutes (`HUMAN_REVIEW_IDLE_MS` overrides).
+
+**Health check** (exit 0 when the server is up, 22 or 7 when it is not):
+
+```sh
+curl -sf "http://127.0.0.1:$(node -p "JSON.parse(require('fs').readFileSync(process.env.HUMAN_REVIEW_STATE_DIR+'/server.json')).port")/health"
+```
+
+```text
+{"ok":true,"pid":28583,"protocol":10}
+```
+
+Without a server, the CLI reads the saved state instead and still exits 0, reporting `"server_running": false`. With one it reports `"server_running": true`:
+
+```sh
+node src/cli.js status "$HUMAN_REVIEW_STATE_DIR/demo.md"    # "status": "idle", "feedback_waiting": false
+```
+
+**Stop** the server with `kill <pid>` (the `pid` in `server.json` and in the health reply).
+
+**Tests:**
+
+```sh
+npm test        # node --test --test-force-exit --test-timeout=60000
+```
+
+Expected: exit 0, ending with `# tests 135`, `# pass 135`, `# fail 0` (about 7 seconds). The count grows as tests are added; `# fail 0` is the check.
+
 ## What this skill lets you do
 
 - **Edit text directly and tweak basic formatting** (e.g., bold, italic).
