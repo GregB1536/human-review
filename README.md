@@ -109,6 +109,68 @@ npm test        # node --test --test-force-exit --test-timeout=60000
 
 Expected: exit 0, ending with `# tests 135`, `# pass 135`, `# fail 0` (about 7 seconds). The count grows as tests are added; `# fail 0` is the check.
 
+## Operator quickstart: feedback states and recovery
+
+Human Review has no job queue module. The thing that queues is a **feedback batch**: when the user hits Send, the server stores one batch per reviewed target, and it stays stored until an agent acknowledges it. "The queue" below means those pending batches. Everything is in `state.json` inside the state directory (`~/.human-review`, or `$HUMAN_REVIEW_STATE_DIR`), with the running server's port, pid and token in `server.json` beside it. Every command here was run against a throwaway `HUMAN_REVIEW_STATE_DIR`; none of them needs, or should get, a hand-edit of your real `state.json`.
+
+### 1. Quickstart: inspect
+
+```sh
+human-review status <file-or-localhost-url>     # instant, never blocks, never starts a server
+```
+
+It prints JSON and exits 0 whether or not a server is running (from a checkout: `node src/cli.js status <target>`).
+
+```text
+{ "status": "feedback-waiting", "feedback_waiting": true, "agent_listening": false,
+  "review_open": false, "server_running": true, "unsent": { "comments": 1, "edits": 0 } }
+```
+
+`review_open` appears only when the server answered. With no server it reads `state.json` directly and prints `"server_running": false` and no `review_open`. Health of the server itself: see "Local run and health check" above.
+
+### 2. States
+
+`status` reports the batch state; the browser shows the agent state. Both come from `src/server.js`.
+
+| Where | Value | Meaning |
+| --- | --- | --- |
+| `status` | `idle` | No stored batch for this target. |
+| `status` | `feedback-waiting` | A batch was sent and no agent has acknowledged it. It survives a server restart (it lives in `state.json`). It stays `feedback-waiting` after an agent has taken it, until `--ack`. |
+| `status` | `agent_listening` true/false | A `poll` is currently blocked on this target. |
+| `status` | `unsent.comments` / `unsent.edits` | Feedback on the page that has not been sent yet. Kept on disk, not part of any batch. |
+| agent (browser) | `idle` | No batch, no poll. |
+| agent (browser) | `listening` | A poll is waiting and there is no batch. |
+| agent (browser) | `stranded` | A batch is stored but nothing took it and nothing is polling. Needs recovery 1 below. |
+| agent (browser) | `working` | The batch was handed to an agent and is not acked yet. |
+| agent (browser) | `queued` | The user sent again while the agent was still working; the second batch ships on the agent's next poll. Nothing to do. |
+
+What `poll` prints, by its `status` field:
+
+| `poll` status | Meaning | What to do |
+| --- | --- | --- |
+| `feedback` | A batch: apply it, then poll again with `--ack`. | Normal. |
+| `timeout` | Only with `--timeout`, or after 12 hours of an open wait. Nothing arrived. | Run the same poll again, or `status`. |
+| `closed` | The review ended. `reason` is `ended` (End review), `window_closed` (tab closed, or no connection for 30 minutes), or `no_review_open` (no tab opened within 10 seconds). Unsent items are kept. | Stop polling. Reopen the target to continue. |
+| `superseded` | A newer poll for the same target took over. | Stop; do not poll again from this task. |
+
+### 3. Recovery
+
+Do not delete `state.json` or `server.json`: that destroys the pending batches. Unsent comments, saved edits and batches untouched for 30 days are pruned automatically.
+
+1. **`stranded` or `feedback-waiting` and nobody polling** (agent turn ended before the user hit Send): run `human-review poll <target>`. Pending feedback is delivered first, immediately. Verified: it printed the batch with `"status": "feedback"`.
+2. **Agent took the batch but died before acking** (`working`, or `feedback-waiting` that never clears): run `human-review poll <target>` again. The same batch is handed over again; apply it, then run `human-review poll <target> --ack`, which clears the batch and waits for the next one. Verified: after the `--ack` poll, `status` read `idle`.
+3. **Server dead or wedged**: `kill <pid>` (pid from `server.json`; `kill -9` if it ignores that). The next `poll` or open starts a new server by itself, and the stored batch is still there. A stale `server.lock` from a dead pid is cleared by the server on start. Verified: after `kill -9`, `status` still read `feedback-waiting` with `"server_running": false`, and the next `poll` ran on a new pid.
+4. **Review closed with unsent feedback** (`closed`, unsent counts above 0): the items are kept. Open the same target again; the page offers to restore or discard them. Discarding is the user's click in the browser; there is no CLI command for it.
+5. **A poll that hangs open on a target nobody is reviewing**: it ends itself with `closed` / `no_review_open` after 10 seconds. Verified with `HUMAN_REVIEW_NO_REVIEW_GRACE_MS=1000`.
+
+### 4. Smoke test
+
+```sh
+npm test
+```
+
+Result when this section was written: exit 0, `# tests 135`, `# pass 135`, `# fail 0`.
+
 ## What this skill lets you do
 
 - **Edit text directly and tweak basic formatting** (e.g., bold, italic).
