@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "human-review-smoke-"));
-const env = { ...process.env, HUMAN_REVIEW_STATE_DIR: stateDir };
+process.env.HUMAN_REVIEW_STATE_DIR = stateDir; // isolates the in-process server leg too
+const env = { ...process.env };
+test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
 // src/cli.js is a script (it runs on load), so the real entrypoint is exercised
 // by executing it. Nothing is mocked: the full module graph loads for real.
