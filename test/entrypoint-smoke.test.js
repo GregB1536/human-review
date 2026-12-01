@@ -20,7 +20,7 @@ const run = (...args) => spawnSync(process.execPath, ["src/cli.js", ...args], { 
 test("entrypoint loads its whole import graph and prints help", () => {
   const r = run("--help");
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, new RegExp(`^human-review ${pkg.version.replace(/\./g, "\\.")}`));
+  assert.ok(r.stdout.startsWith(`human-review ${pkg.version}`), r.stdout);
   assert.match(r.stdout, /human-review poll <target>/);
   assert.equal(r.stderr, "");
 });
