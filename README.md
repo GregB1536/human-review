@@ -205,6 +205,19 @@ Check out [Behind the Craft](https://behindthecraft.com), my personal AI system 
 
 Subscribe to my [YouTube channel](https://www.youtube.com/@PeterYangYT?sub_confirmation=1) and [newsletter](https://creatoreconomy.so) for practical AI tutorials and interviews.
 
+## Folder map
+
+Folder map — one row per top-level folder. A new folder gets a row here in the same commit; the "What does not" column says where the wrong kind of file goes instead.
+
+| Folder | What belongs there | What does not |
+| --- | --- | --- |
+| `.github/` | GitHub Actions workflows for publishing and testing the package. | Application code or tests, which go in src/ and test/. |
+| `assets/` | Images used by the README such as the logo. | Spec screenshots, which go in spec-assets/. |
+| `design-ref/` | Visual design reference page (Redline) and its notes. | Runtime source code, which goes in src/. |
+| `spec-assets/` | Screenshots of the main action and value screens used by the spec. | README logo images, which go in assets/. |
+| `src/` | Node source: server, Chrome client and session modules, anchor text logic and the skill file. | Test files, which go in test/. |
+| `test/` | The JavaScript test files for the source modules. | Production code, which goes in src/. |
+
 ## License
 
 MIT
